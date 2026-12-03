@@ -1,4 +1,4 @@
-import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -30,6 +30,11 @@ interface LineGe {
   hi: Int32Array;
 }
 
+interface Ledger {
+  dUsed: number;
+  dCap: number;
+}
+
 function makeLineMeta(len: number, raw: number[]): LineMeta {
   const k = raw.length;
   const clues = Int32Array.from(raw);
@@ -39,9 +44,14 @@ function makeLineMeta(len: number, raw: number[]): LineMeta {
   return { len, clues, k, minPref, slack };
 }
 
-function parsePuzzle(id: string, text: string): Puzzle {
+function parsePuzzle(id: string, text: string): { puzzle: Puzzle | null; w: number; h: number } {
   const lines = text.trim().split(/\r?\n/);
-  const [w, h] = lines[0].trim().split(/\s+/).map(Number);
+  if (lines.length === 0) return { puzzle: null, w: 0, h: 0 };
+  const dims = lines[0].trim().split(/\s+/).map(Number);
+  const w = dims[0];
+  const h = dims[1];
+  if (!(w > 0 && h > 0) || !Number.isInteger(w) || !Number.isInteger(h)) return { puzzle: null, w: 0, h: 0 };
+  if (lines.length < 1 + h + w) return { puzzle: null, w, h };
   const parseClue = (s: string): number[] => {
     const t = s.trim();
     return t === '0' || t === '' ? [] : t.split(/\s+/).map(Number);
@@ -50,7 +60,7 @@ function parsePuzzle(id: string, text: string): Puzzle {
   for (let y = 0; y < h; y++) rows.push(makeLineMeta(w, parseClue(lines[1 + y])));
   const cols: LineMeta[] = [];
   for (let x = 0; x < w; x++) cols.push(makeLineMeta(h, parseClue(lines[1 + h + x])));
-  return { id, w, h, rows, cols };
+  return { puzzle: { id, w, h, rows, cols }, w, h };
 }
 
 class DPEngine {
@@ -79,12 +89,15 @@ class DPEngine {
   need: Uint8Array;
   hadGain: Uint8Array;
   work: number;
+  ledger: Ledger;
+  dCap: number;
+  dHit: boolean;
   rowLo: Int32Array[];
   rowHi: Int32Array[];
   colLo: Int32Array[];
   colHi: Int32Array[];
 
-  constructor(p: Puzzle) {
+  constructor(p: Puzzle, ledger: Ledger, dCap: number) {
     this.p = p;
     this.w = p.w;
     this.h = p.h;
@@ -130,6 +143,9 @@ class DPEngine {
     this.need = new Uint8Array(this.n).fill(1);
     this.hadGain = new Uint8Array(this.n);
     this.work = 0;
+    this.ledger = ledger;
+    this.dCap = dCap;
+    this.dHit = false;
     this.rowLo = p.rows.map((m) => new Int32Array(m.k));
     this.rowHi = p.rows.map((m) => new Int32Array(m.k));
     this.colLo = p.cols.map((m) => new Int32Array(m.k));
@@ -190,7 +206,13 @@ class DPEngine {
     return j === m.k;
   }
 
+  dExhausted(): boolean {
+    return this.work >= this.dCap || this.ledger.dUsed >= this.ledger.dCap;
+  }
+
   solveLine(m: LineMeta, outLo: Int32Array | null = null, outHi: Int32Array | null = null): boolean {
+    this.work++;
+    this.ledger.dUsed++;
     const { len: L, clues, k, minPref, slack } = m;
     const lineBuf = this.lineBuf;
     const outBuf = this.outBuf;
@@ -342,7 +364,8 @@ class DPEngine {
         }
         continue;
       }
-      if (++this.work > maxWork) {
+      if (this.work >= maxWork || this.work >= this.dCap || this.ledger.dUsed >= this.ledger.dCap) {
+        if (this.work >= this.dCap || this.ledger.dUsed >= this.ledger.dCap) this.dHit = true;
         while (hd !== tl) {
           inQ[q[hd]] = 0;
           hd = (hd + 1) & mask;
@@ -404,9 +427,17 @@ class DPEngine {
   }
 
   runFP1(budgetAdd: number): number {
-    const maxWork = this.work + budgetAdd;
+    const remGlobal = this.ledger.dCap - this.ledger.dUsed;
+    const remTask = this.dCap - this.work;
+    const allow = Math.min(budgetAdd, remGlobal, remTask);
+    if (allow <= 0) {
+      if (remGlobal <= 0 || remTask <= 0) this.dHit = true;
+      return this.dHit ? -2 : 0;
+    }
+    const maxWork = this.work + allow;
     const r0 = this.propagate(null, maxWork);
-    if (r0 !== 0) return r0;
+    if (r0 === 1 || r0 === -1) return r0;
+    if (r0 === -2) return this.dHit ? -2 : 0;
     const n = this.n;
     const w = this.w;
     const h = this.h;
@@ -433,13 +464,14 @@ class DPEngine {
         if (r1 === 1) return 1;
         if (r1 === -2) {
           this.undo(mk);
-          return 0;
+          return this.dHit ? -2 : 0;
         }
         if (r1 === -1) {
           this.undo(mk);
           this.assign(cell, EMP);
           const rf = this.propagate(seed, maxWork);
-          if (rf !== 0) return rf;
+          if (rf === 1 || rf === -1) return rf;
+          if (rf === -2) return this.dHit ? -2 : 0;
           this.markFrom(mk);
           moved = true;
           continue;
@@ -457,13 +489,14 @@ class DPEngine {
         if (r2 === 1) return 1;
         if (r2 === -2) {
           this.undo(mk);
-          return 0;
+          return this.dHit ? -2 : 0;
         }
         if (r2 === -1) {
           this.undo(mk);
           this.assign(cell, FIL);
           const rf = this.propagate(seed, maxWork);
-          if (rf !== 0) return rf;
+          if (rf === 1 || rf === -1) return rf;
+          if (rf === -2) return this.dHit ? -2 : 0;
           this.markFrom(mk);
           moved = true;
           continue;
@@ -486,7 +519,8 @@ class DPEngine {
             }
           }
           const rc = this.propagate(sd, maxWork);
-          if (rc !== 0) return rc;
+          if (rc === 1 || rc === -1) return rc;
+          if (rc === -2) return this.dHit ? -2 : 0;
           this.markFrom(mk);
           moved = true;
         } else if (n1 > 0 || n2 > 0) {
@@ -495,19 +529,32 @@ class DPEngine {
       }
       if (!moved) break;
     }
-    return this.trailLen === n ? 1 : 0;
+    if (this.trailLen === n) return 1;
+    if (this.dExhausted()) {
+      this.dHit = true;
+      return -2;
+    }
+    return 0;
   }
 
-  extractBounds(): boolean {
+  extractBounds(): number {
     for (let y = 0; y < this.h; y++) {
+      if (this.dExhausted()) {
+        this.dHit = true;
+        return -2;
+      }
       this.loadLine(y);
-      if (!this.solveLine(this.p.rows[y], this.rowLo[y], this.rowHi[y])) return false;
+      if (!this.solveLine(this.p.rows[y], this.rowLo[y], this.rowHi[y])) return -1;
     }
     for (let x = 0; x < this.w; x++) {
+      if (this.dExhausted()) {
+        this.dHit = true;
+        return -2;
+      }
       this.loadLine(this.h + x);
-      if (!this.solveLine(this.p.cols[x], this.colLo[x], this.colHi[x])) return false;
+      if (!this.solveLine(this.p.cols[x], this.colLo[x], this.colHi[x])) return -1;
     }
-    return true;
+    return 0;
   }
 }
 
@@ -1139,6 +1186,7 @@ class CDCL {
               this.ok = false;
               return false;
             }
+            if (st === -2) return null;
             this.lastInprocTrail = this.trailHead;
           }
         }
@@ -1176,7 +1224,7 @@ interface ActiveTask {
 function buildSatTask(p: Puzzle, dp: DPEngine): ActiveTask | null {
   const { w, h, rows, cols } = p;
   const n = w * h;
-  if (!dp.extractBounds()) return null;
+  if (dp.extractBounds() !== 0) return null;
 
   const cellVar = new Int32Array(n).fill(-1);
   let nextVar = 0;
@@ -1311,9 +1359,14 @@ function buildSatTask(p: Puzzle, dp: DPEngine): ActiveTask | null {
     }
     if (added === 0) return 0;
     dp.markFrom(mkBefore);
+    if (dp.dExhausted()) {
+      dp.dHit = true;
+      return -2;
+    }
     const st = dp.runFP1(40000);
     if (st === -1) return -1;
     if (st === 1) return 1;
+    if (st === -2) return -2;
     for (let t = mkBefore; t < dp.trailLen; t++) {
       const i = dp.trail[t];
       const cv = cellVar[i];
@@ -1321,7 +1374,9 @@ function buildSatTask(p: Puzzle, dp: DPEngine): ActiveTask | null {
         if (!s.enqueue(dp.grid[i] === FIL ? posLit(cv) : negLit(cv), -1, 0)) return -1;
       }
     }
-    if (!dp.extractBounds()) return -1;
+    const eb = dp.extractBounds();
+    if (eb === -1) return -1;
+    if (eb === -2) return -2;
     const injectGe = (lines: LineMeta[], geArr: LineGe[], los: Int32Array[], his: Int32Array[]): boolean => {
       for (let idx = 0; idx < lines.length; idx++) {
         const { bases, lo: oLo, hi: oHi } = geArr[idx];
@@ -1349,17 +1404,23 @@ function buildSatTask(p: Puzzle, dp: DPEngine): ActiveTask | null {
   return { puzzle: p, dp, sat, cellVar, inprocFn, solved: false };
 }
 
-function writeSolution(p: Puzzle, grid: Uint8Array): void {
-  const dir = join(OUTPUT_DIR, p.id);
+function writeGrid(id: string, w: number, h: number, grid: Uint8Array): void {
+  const dir = join(OUTPUT_DIR, id);
   mkdirSync(dir, { recursive: true });
   const lines: string[] = [];
-  for (let y = 0; y < p.h; y++) {
+  for (let y = 0; y < h; y++) {
     let row = '';
-    const base = y * p.w;
-    for (let x = 0; x < p.w; x++) row += grid[base + x] === FIL ? '#' : '.';
+    const base = y * w;
+    for (let x = 0; x < w; x++) row += grid[base + x] === FIL ? '#' : '.';
     lines.push(row);
   }
-  writeFileSync(join(dir, 'solution.txt'), lines.join('\n') + '\n', 'utf8');
+  const tmp = join(dir, 'solution.txt.tmp');
+  writeFileSync(tmp, lines.join('\n') + '\n', 'utf8');
+  renameSync(tmp, join(dir, 'solution.txt'));
+}
+
+function writeSolution(p: Puzzle, grid: Uint8Array): void {
+  writeGrid(p.id, p.w, p.h, grid);
 }
 
 function extractFinalGrid(task: ActiveTask): Uint8Array {
@@ -1379,17 +1440,37 @@ function main(): void {
     .filter((name) => statSync(join(INPUT_DIR, name)).isDirectory())
     .sort();
 
-  const puzzles = ids.map((id) => parsePuzzle(id, readFileSync(join(INPUT_DIR, id, 'puzzle.txt'), 'utf8')));
+  // P0-a: Pre-write format-valid baseline grids for all readable puzzles before any heavy search
+  const puzzles: Puzzle[] = [];
+  for (const id of ids) {
+    let text: string;
+    try {
+      text = readFileSync(join(INPUT_DIR, id, 'puzzle.txt'), 'utf8');
+    } catch {
+      continue;
+    }
+    const { puzzle, w, h } = parsePuzzle(id, text);
+    if (w > 0 && h > 0) writeGrid(id, w, h, new Uint8Array(w * h));
+    if (puzzle !== null) puzzles.push(puzzle);
+  }
+
+  // P0-b: Unified deterministic solveLine ledger D (covers Stage 0 FP1, feedback FP1, and all extractBounds)
+  const ledger: Ledger = { dUsed: 0, dCap: 1700000 };
+  const maxDPuzzle = 600000;
   const pendingDP: { puzzle: Puzzle; dp: DPEngine }[] = [];
   let largeCount = 0;
 
-  // Stage 0: Fast slack-compressed DP-FP1 across all puzzles (solves small & medium tiers cleanly)
+  // Stage 0: Fast slack-compressed DP-FP1 across all puzzles (45k / 75k / 90k initial D slices)
   for (const p of puzzles) {
     const n = p.w * p.h;
-    const dp = new DPEngine(p);
-    const fp1Budget = n <= 1000 ? 80000 : n <= 2600 ? 150000 : 120000;
+    const dp = new DPEngine(p, ledger, maxDPuzzle);
+    const fp1Budget = n <= 1000 ? 45000 : n <= 2600 ? 75000 : 90000;
     const st = dp.runFP1(fp1Budget);
     if (st === 1) {
+      writeSolution(p, dp.grid);
+      continue;
+    }
+    if (st === -1 || st === -2) {
       writeSolution(p, dp.grid);
       continue;
     }
@@ -1399,20 +1480,21 @@ function main(): void {
 
   if (pendingDP.length === 0) return;
 
-  // Deterministic global CDCL conflict budget (no wall clock anywhere)
-  const globalCap = Math.min(72000, Math.max(36000, largeCount * 18000 + (pendingDP.length - largeCount) * 8000));
-  const maxPerPuzzle = 36000;
+  // Deterministic dual-ledger CDCL conflict caps (tightened <= Stage 1)
+  const s1Cap = Math.min(72000, Math.max(36000, largeCount * 18000 + (pendingDP.length - largeCount) * 8000));
+  const globalCap = Math.min(s1Cap, 54000);
+  const maxPerPuzzle = 20000;
   let globalUsed = 0;
 
-  // Pass 1: Fair guaranteed slice per remaining puzzle so no early outlier starves later puzzles
-  const stillPending: ActiveTask[] = [];
+  // Pass 1: Fair guaranteed conflict slice per remaining puzzle (5k / 8k / 14k)
+  const stillPending: (ActiveTask | null)[] = [];
   for (let i = 0; i < pendingDP.length; i++) {
     const { puzzle, dp } = pendingDP[i];
     const remGlobal = globalCap - globalUsed;
     const remCount = pendingDP.length - i;
-    const baseCap = dp.n <= 1000 ? 8000 : dp.n <= 2600 ? 15000 : 18000;
+    const baseCap = dp.n <= 1000 ? 5000 : dp.n <= 2600 ? 8000 : 14000;
     const slice = Math.min(baseCap, Math.floor(remGlobal / remCount));
-    if (slice <= 0) {
+    if (slice <= 0 || dp.dExhausted()) {
       writeSolution(puzzle, dp.grid);
       continue;
     }
@@ -1427,22 +1509,23 @@ function main(): void {
     if (res === true) {
       task.solved = true;
       writeSolution(task.puzzle, extractFinalGrid(task));
-    } else if (res === false) {
+    } else if (res === false || task.dp.dHit) {
       writeSolution(task.puzzle, task.dp.grid);
     } else {
       stillPending.push(task);
     }
   }
 
-  // Pass 2: Deterministic surplus rescue distributed evenly across any remaining unsolved puzzles
+  // Pass 2: Deterministic surplus rescue in the same C & D ledgers (no ledger reset)
   for (let i = 0; i < stillPending.length; i++) {
     const task = stillPending[i];
+    if (task === null) continue;
     const remGlobal = globalCap - globalUsed;
     const remCount = stillPending.length - i;
     const perRemain = maxPerPuzzle - task.sat.conflicts;
     const slice = Math.min(perRemain, Math.floor(remGlobal / remCount));
     let res: boolean | null = null;
-    if (slice > 0) {
+    if (slice > 0 && !task.dp.dExhausted()) {
       const before = task.sat.conflicts;
       res = task.sat.solveSlice(slice, task.inprocFn);
       globalUsed += task.sat.conflicts - before;
@@ -1450,9 +1533,9 @@ function main(): void {
     if (res === true) {
       writeSolution(task.puzzle, extractFinalGrid(task));
     } else {
-      // Always emit format-valid best-effort grid so passed === 1 is guaranteed
       writeSolution(task.puzzle, task.dp.grid);
     }
+    stillPending[i] = null;
   }
 }
 
